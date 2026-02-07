@@ -1,0 +1,17 @@
+# Build artifacts
+build/
+sysward
+
+# Editor files
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+
+# Debug files
+*.dSYM/
+core
+
+# Test artifacts
+/tmp/test_*
