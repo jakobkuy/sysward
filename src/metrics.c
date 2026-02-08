@@ -1,15 +1,20 @@
 #include "metrics.h"
 #include "util.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 #define PROC_STAT_PATH      "/proc/stat"
 #define PROC_MEMINFO_PATH   "/proc/meminfo"
 #define PROC_LOADAVG_PATH   "/proc/loadavg"
+#define PROC_UPTIME_PATH    "/proc/uptime"
+#define PROC_NET_DEV_PATH   "/proc/net/dev"
+#define SYS_THERMAL_PATH    "/sys/class/thermal"
 #define BUF_SIZE            4096
 
 int collect_cpu(cpu_metrics_t *cpu)
@@ -142,6 +147,219 @@ int collect_memory(mem_metrics_t *mem)
     } else {
         mem->usage_percent = 0.0;
     }
+
+    return 0;
+}
+
+int collect_temperature(temp_metrics_t *temp)
+{
+    DIR *dir = NULL;
+    struct dirent *entry;
+    char path[512];
+    char buf[64];
+    int found = 0;
+    long millidegrees;
+
+    temp->cpu_celsius = -1.0;  /* Default: unavailable */
+
+    dir = opendir(SYS_THERMAL_PATH);
+    if (!dir) {
+        /* Thermal zone not available - non-fatal */
+        return 0;
+    }
+
+    while ((entry = readdir(dir)) != NULL) {
+        if (strncmp(entry->d_name, "thermal_zone", 12) != 0) {
+            continue;
+        }
+
+        snprintf(path, sizeof(path), "%s/%s/temp", SYS_THERMAL_PATH, entry->d_name);
+
+        if (read_file_to_buf(path, buf, sizeof(buf)) > 0) {
+            if (sscanf(buf, "%ld", &millidegrees) == 1) {
+                temp->cpu_celsius = (double)millidegrees / 1000.0;
+                found = 1;
+                break;  /* Use first thermal zone */
+            }
+        }
+    }
+
+    closedir(dir);
+    (void)found;  /* Suppress unused warning */
+    return 0;
+}
+
+int collect_disks(disk_metrics_t *disks, int *count)
+{
+    struct statvfs stat;
+
+    *count = 0;
+
+    /* For simplicity, just monitor root filesystem */
+    if (statvfs("/", &stat) == 0) {
+        safe_strncpy(disks[0].mount, "/", sizeof(disks[0].mount));
+
+        unsigned long long block_size = stat.f_frsize;
+        disks[0].total_bytes = stat.f_blocks * block_size;
+        disks[0].available_bytes = stat.f_bavail * block_size;
+        disks[0].used_bytes = disks[0].total_bytes - (stat.f_bfree * block_size);
+
+        if (disks[0].total_bytes > 0) {
+            disks[0].usage_percent = 100.0 * (double)disks[0].used_bytes /
+                                     (double)disks[0].total_bytes;
+        } else {
+            disks[0].usage_percent = 0.0;
+        }
+
+        *count = 1;
+    }
+
+    return 0;
+}
+
+int collect_network(net_metrics_t *interfaces, int *count, time_t elapsed)
+{
+    char buf[BUF_SIZE];
+    char *line;
+    int idx = 0;
+
+    *count = 0;
+
+    if (read_file_to_buf(PROC_NET_DEV_PATH, buf, sizeof(buf)) < 0) {
+        return -1;
+    }
+
+    line = buf;
+
+    /* Skip first two header lines */
+    for (int i = 0; i < 2 && *line; i++) {
+        while (*line && *line != '\n') line++;
+        if (*line) line++;
+    }
+
+    /* Parse each interface line */
+    while (*line && idx < MAX_INTERFACES) {
+        char name[32];
+        unsigned long long rx_bytes, tx_bytes;
+        unsigned long long rx_packets, rx_errs, rx_drop, rx_fifo, rx_frame, rx_comp, rx_multi;
+        unsigned long long tx_packets, tx_errs, tx_drop, tx_fifo, tx_colls, tx_carrier, tx_comp;
+
+        /* Skip leading whitespace */
+        while (*line == ' ') line++;
+
+        /* Parse interface name */
+        char *colon = strchr(line, ':');
+        if (!colon) break;
+
+        size_t name_len = (size_t)(colon - line);
+        if (name_len >= sizeof(name)) name_len = sizeof(name) - 1;
+        memcpy(name, line, name_len);
+        name[name_len] = '\0';
+
+        line = colon + 1;
+
+        /* Parse values */
+        if (sscanf(line, "%llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu",
+                   &rx_bytes, &rx_packets, &rx_errs, &rx_drop, &rx_fifo, &rx_frame, &rx_comp, &rx_multi,
+                   &tx_bytes, &tx_packets, &tx_errs, &tx_drop, &tx_fifo, &tx_colls, &tx_carrier, &tx_comp) != 16) {
+            /* Move to next line */
+            while (*line && *line != '\n') line++;
+            if (*line) line++;
+            continue;
+        }
+
+        /* Skip loopback */
+        if (strcmp(name, "lo") == 0) {
+            while (*line && *line != '\n') line++;
+            if (*line) line++;
+            continue;
+        }
+
+        safe_strncpy(interfaces[idx].name, name, sizeof(interfaces[idx].name));
+        interfaces[idx].rx_bytes = rx_bytes;
+        interfaces[idx].tx_bytes = tx_bytes;
+
+        /* Calculate rates */
+        if (interfaces[idx].prev_rx > 0 && elapsed > 0) {
+            interfaces[idx].rx_rate = (double)(rx_bytes - interfaces[idx].prev_rx) / (double)elapsed;
+            interfaces[idx].tx_rate = (double)(tx_bytes - interfaces[idx].prev_tx) / (double)elapsed;
+        } else {
+            interfaces[idx].rx_rate = 0.0;
+            interfaces[idx].tx_rate = 0.0;
+        }
+
+        interfaces[idx].prev_rx = rx_bytes;
+        interfaces[idx].prev_tx = tx_bytes;
+
+        idx++;
+
+        /* Move to next line */
+        while (*line && *line != '\n') line++;
+        if (*line) line++;
+    }
+
+    *count = idx;
+    return 0;
+}
+
+int collect_uptime(long *uptime_seconds)
+{
+    char buf[128];
+    double uptime;
+
+    if (read_file_to_buf(PROC_UPTIME_PATH, buf, sizeof(buf)) < 0) {
+        return -1;
+    }
+
+    if (sscanf(buf, "%lf", &uptime) != 1) {
+        fprintf(stderr, "sysward: failed to parse /proc/uptime\n");
+        return -1;
+    }
+
+    *uptime_seconds = (long)uptime;
+    return 0;
+}
+
+int collect_hostname(char *buf, size_t len)
+{
+    if (gethostname(buf, len) != 0) {
+        safe_strncpy(buf, "unknown", len);
+        return -1;
+    }
+    buf[len - 1] = '\0';  /* Ensure null termination */
+    return 0;
+}
+
+int metrics_init(system_metrics_t *m)
+{
+    memset(m, 0, sizeof(*m));
+    m->temperature.cpu_celsius = -1.0;
+
+    /* Take initial readings for delta calculations */
+    collect_cpu(&m->cpu);
+    collect_network(m->interfaces, &m->interface_count, 0);
+
+    m->last_collection = time(NULL);
+    return 0;
+}
+
+int metrics_collect(system_metrics_t *m)
+{
+    time_t now = time(NULL);
+    time_t elapsed = now - m->last_collection;
+
+    m->timestamp = now;
+    m->last_collection = now;
+
+    /* Collect all metrics - failures are non-fatal */
+    collect_hostname(m->hostname, sizeof(m->hostname));
+    collect_uptime(&m->uptime_seconds);
+    collect_cpu(&m->cpu);
+    collect_loadavg(&m->cpu);
+    collect_memory(&m->memory);
+    collect_temperature(&m->temperature);
+    collect_disks(m->disks, &m->disk_count);
+    collect_network(m->interfaces, &m->interface_count, elapsed);
 
     return 0;
 }
